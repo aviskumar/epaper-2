@@ -2,7 +2,6 @@
    E-Paper Reader — Premium Mobile-First Stylesheet
    ========================================================= */
 
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
 
 /* ── CSS Variables ─────────────────────────────────────── */
 :root {
@@ -31,7 +30,7 @@
     --shadow-xl: 0 20px 60px rgba(15,23,42,0.2);
 
     --sidebar-width: clamp(240px, 30vw, 300px);
-    --drawer-width: 180px;
+    --drawer-width: clamp(140px, 20vw, 180px);
     --toolbar-h: 60px;
     --mobile-bar-h: 72px;
 
@@ -919,7 +918,6 @@ body.is-interacting .zoom-toast {
     }
 
     /* Hide thumbnail drawer */
-    #thumbnail-drawer,
     .thumbnail-drawer { display: none !important; }
 
     /* Hide desktop toolbar center */

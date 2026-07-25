@@ -1,13 +1,6 @@
-import shutil
-import asyncio
-import contextlib
-import ipaddress
-import tempfile
-import time
-import re
-import urllib.parse
+import socket
 from collections import OrderedDict
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Dict, Any, Tuple, Optional
 
@@ -17,6 +10,15 @@ import img2pdf
 from fastapi import FastAPI, BackgroundTasks, HTTPException
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from fastapi.middleware.gzip import GZipMiddleware
+
+import shutil
+import asyncio
+import ipaddress
+import tempfile
+import time
+import re
+import urllib.parse
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
@@ -81,7 +83,7 @@ class TTLCache:
 
 
 TR_CACHE = TTLCache()
-ODISHA_CACHE = TTLCache()
+ODISHA_CACHE = TTLCache(maxsize=1000)
 
 _http_session: Optional[aiohttp.ClientSession] = None
 
@@ -113,14 +115,22 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         sweep_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
+        with suppress(asyncio.CancelledError):
             await sweep_task
         await _http_session.close()
         _http_session = None
 
 
 app = FastAPI(lifespan=lifespan)
+app.add_middleware(GZipMiddleware, minimum_size=1000)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+@app.middleware("http")
+async def add_cache_control_header(request, call_next):
+    response = await call_next(request)
+    if request.url.path.startswith("/static/"):
+        response.headers["Cache-Control"] = "public, max-age=86400"
+    return response
 
 
 # --- SHARED HELPERS ---
@@ -133,7 +143,7 @@ def _validate_date_str(date_str: str) -> None:
         raise HTTPException(status_code=400, detail="date_str must be an 8-digit YYYYMMDD value.")
 
 
-def _is_safe_upstream_url(url: str) -> bool:
+async def _is_safe_upstream_url(url: str) -> bool:
     try:
         parsed = urllib.parse.urlparse(url)
     except ValueError:
@@ -146,10 +156,15 @@ def _is_safe_upstream_url(url: str) -> bool:
     if host.lower() == "localhost":
         return False
     try:
-        ip = ipaddress.ip_address(host)
-    except ValueError:
-        return True
-    return not (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast)
+        loop = asyncio.get_running_loop()
+        addr_info = await loop.getaddrinfo(host, None)
+        for _, _, _, _, sockaddr in addr_info:
+            ip = ipaddress.ip_address(sockaddr[0])
+            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+                return False
+    except (socket.gaierror, ValueError):
+        return False
+    return True
 
 
 async def shared_compile_images_to_pdf(
@@ -168,7 +183,7 @@ async def shared_compile_images_to_pdf(
 
         async def download_one(idx: int, url: str):
             async with semaphore:
-                if not _is_safe_upstream_url(url):
+                if not await _is_safe_upstream_url(url):
                     return (idx, None)
                 try:
                     async with session.get(url, headers=headers) as res:
@@ -195,10 +210,10 @@ async def shared_compile_images_to_pdf(
         await asyncio.to_thread(_compile)
 
     except HTTPException:
-        cleanup_temp_directory(temp_dir_path)
+        await asyncio.to_thread(cleanup_temp_directory, temp_dir_path)
         raise
     except Exception as e:
-        cleanup_temp_directory(temp_dir_path)
+        await asyncio.to_thread(cleanup_temp_directory, temp_dir_path)
         raise HTTPException(status_code=500, detail=f"PDF compilation failed: {e}")
     background_tasks.add_task(cleanup_temp_directory, temp_dir_path)
     response_headers = {"Content-Disposition": f'attachment; filename="{final_pdf_path.name}"'}
@@ -250,8 +265,11 @@ def parse_payload(data: dict, lang: str, paper: str, city: str) -> Tuple[str, st
     else:
         decoded = encoded_payload.translate(TR_TRANSLATE_TABLE)
         
-    parts = decoded.split("q!")
-    return parts[0], parts[1].rstrip("/"), parts[2]
+    try:
+        parts = decoded.split("q!")
+        return parts[0], parts[1].rstrip("/"), parts[2]
+    except Exception:
+        raise HTTPException(status_code=502, detail="Malformed upstream payload")
 
 # --- ODISHA POST CONFIGURATION & HELPERS ---
 ODISHA_HEADERS = {
@@ -363,7 +381,7 @@ async def get_odishapost_image(page: int, date_str: str = None) -> StreamingResp
     url = next((p["url"] for p in pages if p["page"] == page), None)
     if not url:
         raise HTTPException(status_code=404, detail="Page not found.")
-    if not _is_safe_upstream_url(url):
+    if not await _is_safe_upstream_url(url):
         raise HTTPException(status_code=502, detail="Refusing to fetch an unsafe upstream URL.")
 
     async def generate():
@@ -390,7 +408,7 @@ async def check_odisha_exists(date_str: str) -> bool:
     try:
         await get_odisha_homepage_data(date_str)
         return True
-    except HTTPException:
+    except Exception:
         return False
 
 # --- ROUTES: MASTER (TradingRef) ---
@@ -441,6 +459,8 @@ async def get_master_pages(date_str: str, lang: str, paper: str, city: str) -> J
             
             if tr_type == "pdfl":
                 filename = part.lstrip('/').split('/')[-1]
+                # The first 10 characters of the filename act as the PDF decryption password.
+                # Do NOT remove or modify this slice unless TradingRef changes their naming convention.
                 page_data["password"] = filename[:10]
                 
             pages.append(page_data)
@@ -458,7 +478,7 @@ async def get_master_file(idx: int, date_str: str, lang: str, paper: str, city: 
     
     if tr_type == "pdfc" and idx == 0:
         url = f"{base_url}/{payload.lstrip('/')}"
-        if not _is_safe_upstream_url(url):
+        if not await _is_safe_upstream_url(url):
             raise HTTPException(status_code=502, detail="Refusing to fetch an unsafe upstream URL.")
         async with session.get(url, headers=TR_HEADERS) as res:
             content_type = res.headers.get("Content-Type", "")
@@ -478,7 +498,7 @@ async def get_master_file(idx: int, date_str: str, lang: str, paper: str, city: 
     else:
         raise HTTPException(status_code=400, detail="Invalid type")
 
-    if not _is_safe_upstream_url(url):
+    if not await _is_safe_upstream_url(url):
         raise HTTPException(status_code=502, detail="Refusing to fetch an unsafe upstream URL.")
 
     async def generate():

@@ -125,11 +125,12 @@ const Reader = {
             c.width = 0; c.height = 0;
         });
 
+        if (DOM.readerCanvas) {
+            DOM.readerCanvas.width = 0;
+            DOM.readerCanvas.height = 0;
+        }
+
         if (this.pdfDoc) {
-            if (DOM.readerCanvas) {
-                DOM.readerCanvas.width = 0;
-                DOM.readerCanvas.height = 0;
-            }
             try { await this.pdfDoc.destroy(); } catch (e) { console.warn('pdfDoc.destroy() failed:', e); }
         }
         for (const doc of this.pdfPageCache.values()) {
@@ -175,7 +176,15 @@ const Reader = {
     initViewer() {
         this.pageNum = 1;
         this.rotation = 0;
-        this.fit = 'page';
+        try {
+            this.fit = localStorage.getItem('readerFit') || 'page';
+            const savedZoom = localStorage.getItem('readerZoom');
+            if (this.fit === 'custom' && savedZoom) {
+                this.zoom = parseInt(savedZoom, 10);
+            }
+        } catch (e) {
+            this.fit = 'page';
+        }
 
         DOM.emptyState.classList.add('hidden');
         DOM.floatingIndicator.classList.remove('hidden');
@@ -196,7 +205,20 @@ const Reader = {
     },
 
     async fetchPageDoc(pageNum) {
-        if (this.pdfPageCache.has(pageNum)) return this.pdfPageCache.get(pageNum);
+        if (this.pdfPageCache.has(pageNum)) {
+            const doc = this.pdfPageCache.get(pageNum);
+            this.pdfPageCache.delete(pageNum);
+            this.pdfPageCache.set(pageNum, doc);
+            return doc;
+        }
+
+        if (this.pdfPageCache.size >= 5) {
+            const oldestKey = this.pdfPageCache.keys().next().value;
+            const oldDoc = this.pdfPageCache.get(oldestKey);
+            try { await oldDoc.destroy(); } catch (e) { }
+            this.pdfPageCache.delete(oldestKey);
+        }
+
         const pageObj = this.pageData[pageNum - 1];
 
         const res = await fetch(pageObj.url);
@@ -216,6 +238,12 @@ const Reader = {
     },
 
     async renderPage(withTransition = false) {
+        if (!this.total) return;
+        if (this.scrollMode) {
+            const el = document.getElementById(`scroll-page-${this.pageNum}`);
+            if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            return;
+        }
         if (this.isRendering) return;
         this.isRendering = true;
 
@@ -504,20 +532,40 @@ const Reader = {
         if (mobPageNum) mobPageNum.textContent = `${approxPage}/${this.total}`;
     },
 
+    _thumbObserver: null,
+
     buildThumbnails() {
         const drawer = DOM.thumbnailList;
         drawer.querySelectorAll('canvas').forEach(c => { c.width = 0; c.height = 0; });
         drawer.innerHTML = '';
+        
+        if (this._thumbObserver) {
+            this._thumbObserver.disconnect();
+        }
+
+        this._thumbObserver = new IntersectionObserver((entries) => {
+            entries.forEach(entry => {
+                if (entry.isIntersecting) {
+                    const div = entry.target;
+                    const i = parseInt(div.dataset.pageNum, 10);
+                    if (!div.dataset.rendered) {
+                        div.dataset.rendered = 'true';
+                        this.renderThumbnail(i, div);
+                    }
+                }
+            });
+        }, { root: DOM.thumbnailDrawer, rootMargin: '200px' });
+
         for (let i = 1; i <= this.total; i++) {
             const div = document.createElement('div');
             div.className = 'thumb-item';
             div.id = `thumb-${i}`;
+            div.dataset.pageNum = i;
             div.onclick = () => { this.pageNum = i; this.renderPage(); };
             div.innerHTML = `<div class="thumb-page-num">${i}</div>`;
             drawer.appendChild(div);
 
-            const delay = this.mode === 'pdfl' ? i * 400 : i * 100;
-            setTimeout(() => this.renderThumbnail(i, div), delay);
+            this._thumbObserver.observe(div);
         }
     },
 
@@ -551,6 +599,7 @@ const Reader = {
     zoomOut() { this.applyLiveZoom(this.zoom - 25); },
     setFit(mode) {
         this.fit = mode;
+        try { localStorage.setItem('readerFit', mode); } catch (e) {}
         if (this.scrollMode) this.applyLiveZoom(100);
         else this.renderPage();
     },
@@ -619,6 +668,10 @@ const Reader = {
 
         this.zoom = Math.round(Math.max(25, Math.min(newZoom, 500)));
         this.fit = 'custom';
+        try {
+            localStorage.setItem('readerZoom', this.zoom);
+            localStorage.setItem('readerFit', 'custom');
+        } catch (e) {}
         if (DOM.zoomText) DOM.zoomText.innerText = `${this.zoom}%`;
 
         // --- APPLY ZOOM ---
@@ -690,7 +743,7 @@ const UI = {
     },
     setTheme(theme) {
         document.documentElement.setAttribute('data-theme', theme);
-        localStorage.setItem('theme', theme);
+        try { localStorage.setItem('theme', theme); } catch(e) {}
     },
     toggleFullscreen() {
         if (!document.fullscreenElement) {
@@ -795,6 +848,8 @@ const Library = {
         this.fetchIndex();
     },
 
+    _fetchIndexController: null,
+    
     async fetchIndex() {
         DOM.langSelect.innerHTML = '<option>- Loading -</option>';
         DOM.langSelect.disabled = true;
@@ -806,14 +861,18 @@ const Library = {
         if (!dateRaw) return;
         const dateStr = dateRaw.replace(/-/g, '');
 
+        if (this._fetchIndexController) this._fetchIndexController.abort();
+        this._fetchIndexController = new AbortController();
+
         try {
-            const res = await fetch(`/api/index/${dateStr}`);
+            const res = await fetch(`/api/index/${dateStr}`, { signal: this._fetchIndexController.signal });
             if (res.ok) {
                 AppState.index = await res.json();
             } else {
                 AppState.index = {};
             }
         } catch (e) {
+            if (e.name === 'AbortError') return;
             console.error(e);
             AppState.index = {};
         }
@@ -826,7 +885,12 @@ const Library = {
         DOM.langSelect.disabled = false;
     },
 
+    _isLoading: false,
+
     async startReading() {
+        if (this._isLoading) return;
+        this._isLoading = true;
+        
         if (window.innerWidth <= 768) {
             // Properly close sidebar AND remove backdrop
             DOM.sidebar.classList.remove('open-mobile');
@@ -886,6 +950,8 @@ const Library = {
         } catch (err) {
             handleError("Failed to load edition.", err);
             UI.setLoader(false);
+        } finally {
+            this._isLoading = false;
         }
     },
 
@@ -992,6 +1058,10 @@ const Library = {
             logDebug(`[Download] ${validInputs.length} of ${pages.length} pages ready for merge`);
             if (validInputs.length === 0) throw new Error("No valid pages processed for download");
 
+            if (validInputs.length < pages.length) {
+                alert(`Warning: ${pages.length - validInputs.length} page(s) could not be decrypted and were excluded from the download.`);
+            }
+
             UI.setLoader(true, paper, "Merging pages...", 80);
             filesToCleanup.add("/output/out.pdf");
             safeUnlink("/output/out.pdf");
@@ -1043,11 +1113,12 @@ const Library = {
     },
 
     saveRecent(lang, paper, city) {
-        let r = JSON.parse(localStorage.getItem('recents') || '[]');
+        let r = [];
+        try { r = JSON.parse(localStorage.getItem('recents') || '[]'); } catch (e) { r = []; }
         r = r.filter(x => !(x.paper === paper && x.city === city));
         r.unshift({ lang, paper, city });
         if (r.length > 5) r.pop();
-        localStorage.setItem('recents', JSON.stringify(r));
+        try { localStorage.setItem('recents', JSON.stringify(r)); } catch(e) {}
         this.renderRecents();
     },
 
@@ -1073,7 +1144,8 @@ const Library = {
     },
 
     renderRecents() {
-        const r = JSON.parse(localStorage.getItem('recents') || '[]');
+        let r = [];
+        try { r = JSON.parse(localStorage.getItem('recents') || '[]'); } catch (e) { r = []; }
         const section = DOM.recentSection;
         if (r.length === 0) return section.classList.add('hidden');
         section.classList.remove('hidden');
@@ -1120,7 +1192,8 @@ document.addEventListener("DOMContentLoaded", () => {
         }).catch(err => console.error("WASM Load Error:", err));
     }
 
-    const savedTheme = localStorage.getItem('theme');
+    let savedTheme = null;
+    try { savedTheme = localStorage.getItem('theme'); } catch(e) {}
     if (savedTheme) {
         Config.themeIdx = Config.themes.indexOf(savedTheme);
         UI.setTheme(savedTheme);
@@ -1237,7 +1310,6 @@ document.addEventListener("DOMContentLoaded", () => {
                 e.touches[0].clientY - e.touches[1].clientY
             );
             pinchStartZoom = Reader.zoom;
-            isPanning = false;
             DOM.readerCanvas.classList.add('fast-zoom');
             e.preventDefault();
         } else if (e.touches.length === 1) {
